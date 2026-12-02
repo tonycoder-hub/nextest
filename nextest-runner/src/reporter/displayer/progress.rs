@@ -18,9 +18,12 @@ use anstyle_progress::TermProgress;
 use indicatif::{ProgressBar, ProgressDrawTarget};
 use nextest_metadata::{RustBinaryId, TestCaseName};
 use owo_colors::OwoColorize;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 use std::{
     cmp::{max, min},
     env, fmt,
+    io::{self, Write},
     str::FromStr,
     time::{Duration, Instant},
 };
@@ -200,6 +203,10 @@ pub(super) struct ProgressBarState {
     // Size in bytes for chunking println calls. Configurable via the
     // undocumented __NEXTEST_PROGRESS_PRINTLN_CHUNK_SIZE env var.
     println_chunk_size: usize,
+    // Test-only capture of log lines. Production writes them to stderr, which
+    // is also the progress bar's draw target. Tests point both at this buffer.
+    #[cfg(test)]
+    log_buffer: Option<Arc<Mutex<Vec<u8>>>>,
     // Reasons for hiding the progress bar. We show the progress bar if none of
     // these are set and hide it if any of them are set.
     //
@@ -222,9 +229,7 @@ impl ProgressBarState {
         max_progress_running: MaxProgressRunning,
     ) -> Self {
         let bar = ProgressBar::new(run_count as u64);
-        let run_count_width = format!("{run_count}").len();
-        let suffix = format!("{{pos:>{run_count_width}}}/{{len:{run_count_width}}}: {{msg}}");
-        bar.set_style(progress_bar_style(progress_chars, &suffix));
+        style_progress_bar(&bar, run_count, progress_chars);
 
         let running_tests =
             (!matches!(max_progress_running, MaxProgressRunning::Count(0))).then(Vec::new);
@@ -247,6 +252,8 @@ impl ProgressBarState {
             running_tests,
             buffer: String::new(),
             println_chunk_size,
+            #[cfg(test)]
+            log_buffer: None,
             hidden_no_capture: false,
             hidden_run_paused: false,
             hidden_info_response: false,
@@ -272,21 +279,30 @@ impl ProgressBarState {
             return;
         }
 
-        // println below also forces a redraw, so we don't need to call
-        // force_draw in this case.
-
-        // ProgressBar::println is only called if there's something in the
-        // buffer, for two reasons:
+        // Chunk so a large burst still redraws the bar between pieces. A hidden
+        // bar drops `ProgressBar::println`, which keeps paused and info screens
+        // from being interrupted; preserve that.
         //
-        // 1. If passed in nothing at all, it prints an empty line.
-        // 2. It forces a full redraw.
-        //
-        // But if self.buffer is too large, we can overwhelm the terminal with
-        // large amounts of non-progress-bar output, causing the progress bar to
-        // flicker in and out. To avoid those issues, we chunk the output to
-        // maintain progress bar visibility by redrawing it regularly.
+        // A visible bar must not use `ProgressBar::println`. indicatif 0.18.6
+        // pads each log line with spaces out to the terminal width and omits
+        // the newline, counting on the terminal to wrap. Enlarging the window
+        // then reflows the finished output.
+        // https://github.com/nextest-rs/nextest/issues/3718
+        #[cfg(test)]
+        let log_buffer = self.log_buffer.clone();
         print_lines_in_chunks(&self.buffer, self.println_chunk_size, |chunk| {
-            self.bar.println(chunk);
+            if self.should_hide() {
+                self.bar.println(chunk);
+                return;
+            }
+            self.bar.suspend(|| {
+                #[cfg(test)]
+                if let Some(buffer) = &log_buffer {
+                    write_progress_log_buffer(buffer, chunk);
+                    return;
+                }
+                write_progress_log_stderr(chunk);
+            });
         });
     }
 
@@ -525,6 +541,45 @@ impl ProgressBarState {
     }
 }
 
+fn style_progress_bar(bar: &ProgressBar, run_count: usize, progress_chars: &str) {
+    let run_count_width = format!("{run_count}").len();
+    let suffix = format!("{{pos:>{run_count_width}}}/{{len:{run_count_width}}}: {{msg}}");
+    bar.set_style(progress_bar_style(progress_chars, &suffix));
+}
+
+/// Writes one log chunk, adding a newline when the chunk does not already end
+/// with one.
+///
+/// The newline is what keeps the line from being glued to whatever is drawn
+/// next, including after the terminal grows.
+fn write_log_chunk(mut write_all: impl FnMut(&[u8]), chunk: &str) {
+    write_all(chunk.as_bytes());
+    if !chunk.ends_with('\n') {
+        write_all(b"\n");
+    }
+}
+
+fn write_progress_log_stderr(chunk: &str) {
+    let mut err = io::stderr().lock();
+    write_log_chunk(
+        |bytes| {
+            let _ = err.write_all(bytes);
+        },
+        chunk,
+    );
+}
+
+#[cfg(test)]
+fn write_progress_log_buffer(buffer: &Mutex<Vec<u8>>, chunk: &str) {
+    let mut guard = buffer.lock().expect("progress log buffer lock");
+    write_log_chunk(
+        |bytes| {
+            guard.extend_from_slice(bytes);
+        },
+        chunk,
+    );
+}
+
 pub(super) fn terminal_progress_value(event: &TestEvent<'_>) -> TermProgress {
     match &event.kind {
         TestEventKind::RunStarted { .. }
@@ -759,6 +814,11 @@ mod tests {
     };
     use bytes::Bytes;
     use chrono::Local;
+    use indicatif::TermLike;
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
 
     #[test]
     fn terminal_progress_value_escape_codes() {
@@ -1300,5 +1360,127 @@ mod tests {
             errors: None,
         }
         .into()
+    }
+
+    /// Finished status lines must be real terminal lines.
+    ///
+    /// indicatif 0.18.6's `ProgressBar::println` pads each log line with spaces
+    /// out to the terminal width and does not write a newline, counting on the
+    /// terminal to wrap. Enlarging the window then reflows those lines, so the
+    /// finished run shifts. See
+    /// <https://github.com/nextest-rs/nextest/issues/3718>.
+    #[test]
+    fn log_lines_above_progress_bar_end_with_newline() {
+        const WIDTH: u16 = 80;
+        let (mut state, recorded) = state_recording_progress_bar(WIDTH);
+        // Two newline-terminated lines, then a final fragment with no newline.
+        // Every one of them has to be committed with a newline.
+        state.write_buf("STATUS-LINE-MARKER\nOTHER-MARKER\nBARE-MARKER");
+        state.tick(&Styles::default());
+
+        let raw =
+            String::from_utf8_lossy(&recorded.lock().expect("progress log buffer lock").clone())
+                .into_owned();
+        assert_line_ends_with_newline(&raw, "STATUS-LINE-MARKER");
+        assert_line_ends_with_newline(&raw, "OTHER-MARKER");
+        assert_line_ends_with_newline(&raw, "BARE-MARKER");
+    }
+
+    fn assert_line_ends_with_newline(raw: &str, line: &str) {
+        let Some(idx) = raw.find(line) else {
+            panic!("missing {line:?} in progress output:\n{raw:?}");
+        };
+        let after = &raw[idx + line.len()..];
+        assert!(
+            after.starts_with('\n'),
+            "line {line:?} must end with a newline so enlarging the terminal does not reflow it; following bytes: {:?}",
+            after.chars().take(24).collect::<String>()
+        );
+    }
+
+    fn state_recording_progress_bar(width: u16) -> (ProgressBarState, Arc<Mutex<Vec<u8>>>) {
+        let mut state =
+            ProgressBarState::new(NextestRunMode::Test, 4, "=> ", MaxProgressRunning::Count(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let bar = ProgressBar::with_draw_target(
+            Some(4),
+            ProgressDrawTarget::term_like(Box::new(RecordingTerm {
+                width,
+                height: 24,
+                bytes: Arc::clone(&recorded),
+            })),
+        );
+        super::style_progress_bar(&bar, 4, "=> ");
+        state.bar = bar;
+        // The bar and the log writer have to share a buffer. `println` used to
+        // draw the line through the bar; the fix writes it directly.
+        state.log_buffer = Some(Arc::clone(&recorded));
+        (state, recorded)
+    }
+
+    #[derive(Debug)]
+    struct RecordingTerm {
+        width: u16,
+        height: u16,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl RecordingTerm {
+        fn push(&self, bytes: impl AsRef<[u8]>) {
+            self.bytes
+                .lock()
+                .expect("progress log buffer lock")
+                .extend_from_slice(bytes.as_ref());
+        }
+    }
+
+    impl TermLike for RecordingTerm {
+        fn width(&self) -> u16 {
+            self.width
+        }
+
+        fn height(&self) -> u16 {
+            self.height
+        }
+
+        fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+            self.push(format!("\x1b[{n}A"));
+            Ok(())
+        }
+
+        fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+            self.push(format!("\x1b[{n}B"));
+            Ok(())
+        }
+
+        fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+            self.push(format!("\x1b[{n}C"));
+            Ok(())
+        }
+
+        fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+            self.push(format!("\x1b[{n}D"));
+            Ok(())
+        }
+
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.push(s);
+            self.push("\r\n");
+            Ok(())
+        }
+
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            self.push(s);
+            Ok(())
+        }
+
+        fn clear_line(&self) -> io::Result<()> {
+            self.push("\r\x1b[2K");
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
